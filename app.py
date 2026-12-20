@@ -189,7 +189,15 @@ def _polish(fig):
     fig.update_layout(separators=",.", font=dict(size=12))
 
 
-def style(fig, title, h=400, legend="top"):
+def ref_line(fig, xs, y, name, color, dash="dash"):
+    """Garis acuan (mis. rata-rata ITB) yang tampil sebagai item legenda."""
+    xs = list(xs)
+    fig.add_scatter(x=xs, y=[y] * len(xs), mode="lines", name=name, showlegend=True,
+                    line=dict(color=color, dash=dash, width=2),
+                    hovertemplate=f"{name}<extra></extra>")
+
+
+def style(fig, title, h=400, legend="top", ltitle=""):
     _polish(fig)
     right = legend == "right"
     title_cfg = dict(text=title, font=dict(size=15), x=0, xanchor="left", y=1, yanchor="top",
@@ -201,7 +209,7 @@ def style(fig, title, h=400, legend="top"):
                           margin=dict(l=10, r=10, t=60, b=10),
                           uniformtext=dict(minsize=11, mode="hide"),
                           legend=dict(orientation="v", x=1.02, xanchor="left", y=0.5,
-                                      yanchor="middle", title_text=""))
+                                      yanchor="middle", title_text=ltitle))
         return fig
     # Grafik lain: legenda di ATAS area grafik (di bawah judul) agar tidak menutupi label sumbu X.
     if right:
@@ -221,7 +229,7 @@ def style(fig, title, h=400, legend="top"):
                       template="plotly_white", colorway=PAL,
                       margin=dict(l=10, r=10, t=62 + 26 * rows, b=10),
                       legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0,
-                                  title_text=""))
+                                  title_text=ltitle))
     fig.update_xaxes(automargin=True)
     return fig
 
@@ -490,7 +498,8 @@ def mendaftar():
         fig = px.line(t, x="Tahun", y="Pendaftar", color="Nama_Prodi", markers=True,
                       custom_data=["Tahun", "Nama_Prodi"])
         fig.update_xaxes(type="category")
-        show(style(fig, "Jumlah Pendaftar per Program Studi" + ("" if sel_prodi else " (8 teratas)")),
+        show(style(fig, "Jumlah Pendaftar per Program Studi",
+                   ltitle="" if sel_prodi else "8 prodi teratas:"),
              pick=["Tahun", "Nama_Prodi"])
 
     c3, c4 = st.columns(2)
@@ -542,7 +551,8 @@ def prodi_jalur():
         g = (p.assign(R=p.Pendaftar * (p.Status_Registrasi == 1))
              .groupby("Nama_Jalur", as_index=False).R.sum())
         show(style(px.pie(g, names="Nama_Jalur", values="R", hole=0.35),
-                   "Distribusi Penerimaan Mahasiswa berdasarkan Jalur (registrasi ulang)"))
+                   "Distribusi Penerimaan Mahasiswa berdasarkan Jalur",
+                   ltitle="Jalur (mahasiswa registrasi ulang)"))
     with c2:
         # rata-rata acceptance rate per prodi (rata-rata dari angka tiap tahun)
         q = flt(base, ex=["Nama_Prodi"])
@@ -552,10 +562,11 @@ def prodi_jalur():
         pr = t.groupby("Nama_Prodi", as_index=False).Acc.mean().sort_values("Acc", ascending=False)
         itb = yearly(base).Acc.mean()
         fig = px.bar(pr, x="Nama_Prodi", y="Acc", custom_data=["Nama_Prodi"])
-        fig.add_hline(y=itb, line_dash="dash", line_color=PAL[1],
-                      annotation_text=f"Rata-rata ITB {num(itb, 3)}")
+        fig.data[0].update(name="Acceptance rate prodi", showlegend=True,
+                           marker_color=PAL[0])
+        ref_line(fig, pr.Nama_Prodi, itb, "Rata-rata ITB", PAL[1])
         fig.update_xaxes(tickangle=-60)
-        show(style(fig, "Acceptance Rate Program Studi (rata-rata per tahun)"), pick=["Nama_Prodi"])
+        show(style(fig, "Acceptance Rate Program Studi"), pick=["Nama_Prodi"])
 
     # acceptance rate & nilai per prodi x jalur
     q = flt(base, ex=["Nama_Prodi", "Nama_Jalur"])
@@ -568,11 +579,12 @@ def prodi_jalur():
     itb_j = (tb.D / tb.Pendaftar).groupby(tb.Nama_Jalur).mean()
     fig = px.bar(pj, x="Nama_Prodi", y="Acc", color="Nama_Jalur", barmode="group",
                  custom_data=["Nama_Prodi", "Nama_Jalur"])
+    xs = sorted(pj.Nama_Prodi.unique())
     for i, j in enumerate(sorted(pj.Nama_Jalur.unique())):
         if j in itb_j:
-            fig.add_hline(y=itb_j[j], line_dash="dot", line_color=color_for(j) or PAL[i % len(PAL)])
+            ref_line(fig, xs, itb_j[j], f"Rata-rata ITB {singkat(j)}", color_for(j) or PAL[i % len(PAL)], "dot")
     fig.update_xaxes(tickangle=-60)
-    show(style(fig, "Acceptance Rate Jalur Masuk per Program Studi (garis putus = rata-rata ITB per jalur)", 450),
+    show(style(fig, "Acceptance Rate Jalur Masuk per Program Studi", 500),
          pick=["Nama_Prodi", "Nama_Jalur"])
 
     n = q.groupby(["Nama_Prodi", "Nama_Jalur"], as_index=False)[["SumNilai", "NNilai"]].sum()
@@ -581,11 +593,12 @@ def prodi_jalur():
     itb_n = (nb.SumNilai / nb.NNilai.where(nb.NNilai > 0))
     fig = px.bar(n, x="Nama_Prodi", y="Nilai", color="Nama_Jalur", barmode="group",
                  custom_data=["Nama_Prodi", "Nama_Jalur"])
+    xs = sorted(n.Nama_Prodi.unique())
     for i, j in enumerate(sorted(n.Nama_Jalur.unique())):
         if j in itb_n and pd.notna(itb_n[j]):
-            fig.add_hline(y=itb_n[j], line_dash="dot", line_color=color_for(j) or PAL[i % len(PAL)])
+            ref_line(fig, xs, itb_n[j], f"Rata-rata ITB {singkat(j)}", color_for(j) or PAL[i % len(PAL)], "dot")
     fig.update_xaxes(tickangle=-60)
-    show(style(fig, "Rata-Rata Nilai Seleksi per Jalur Masuk dan Program Studi", 450),
+    show(style(fig, "Rata-Rata Nilai Seleksi per Jalur Masuk dan Program Studi", 500),
          pick=["Nama_Prodi", "Nama_Jalur"])
 
 
@@ -632,7 +645,8 @@ def aktif():
         fig = px.line(t.sort_values("Urutan"), x="Semester", y="IPS", color="Nama_Prodi",
                       markers=True, custom_data=["Semester", "Nama_Prodi"], category_orders={"Semester": order(t)})
         fig.update_xaxes(tickangle=-45)
-        show(style(fig, "Rata-Rata IPS per Program Studi" + ("" if sel_prodi else " (8 prodi terbesar)")),
+        show(style(fig, "Rata-Rata IPS per Program Studi",
+                   ltitle="" if sel_prodi else "8 prodi terbesar:"),
              pick=["Semester", "Nama_Prodi"])
 
     c3, c4 = st.columns(2)
@@ -672,7 +686,7 @@ def aktif():
         g = d.groupby("Jumlah_Semester_Ditempuh", as_index=False).Mahasiswa.sum()
         g["Jumlah_Semester_Ditempuh"] = g.Jumlah_Semester_Ditempuh.astype(str)
         show(style(px.pie(g, names="Jumlah_Semester_Ditempuh", values="Mahasiswa", hole=0.45),
-                   f"Jumlah Semester Ditempuh ({last.Semester})", 420))
+                   "Jumlah Semester Ditempuh", 420, ltitle=f"Semester ditempuh<br>({last.Semester})"))
 
 
 def status():
@@ -701,11 +715,13 @@ def status():
         g = g.groupby("Nama_Prodi", as_index=False).Mahasiswa.mean().sort_values("Mahasiswa", ascending=False)
         fig = px.bar(g, x="Nama_Prodi", y="Mahasiswa", custom_data=["Nama_Prodi"])
         if len(g):
-            fig.add_hline(y=g.Mahasiswa.mean(), line_dash="dash", line_color=PAL[1],
-                          annotation_text=f"Rata-rata {num(g.Mahasiswa.mean(), 1)}")
+            fig.data[0].update(name=f"Rata-rata mahasiswa {pilih} per semester", showlegend=True,
+                               marker_color=color_for(pilih) or PAL[0])
+            ref_line(fig, g.Nama_Prodi, g.Mahasiswa.mean(),
+                     f"Rata-rata semua prodi ({num(g.Mahasiswa.mean(), 1)})", "#374151")
         fig.update_xaxes(tickangle=-60)
         fig.update_yaxes(title_text="Rata-rata mahasiswa per semester")
-        show(style(fig, f"Distribusi Mahasiswa {pilih} per Prodi (rata-rata per semester)", 460),
+        show(style(fig, f"Distribusi Mahasiswa {pilih} per Prodi", 460),
              pick=["Nama_Prodi"])
     with c2:
         g = a[a.Status_Akademik == pilih].groupby("Nama_Prodi", as_index=False).Mahasiswa.sum()
