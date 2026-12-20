@@ -162,23 +162,29 @@ def style(fig, title, h=400, legend="top"):
 _PLOTLY_WIDTH = "width" in inspect.signature(st.plotly_chart).parameters
 
 
-def show(fig):
+def show(fig, pick=None):
     # Setiap grafik dibungkus kartu berbingkai, seperti kartu KPI.
+    # pick = kolom yang difilter saat batang/titik grafik diklik (cross-filter).
     with st.container(border=True):
-        if _PLOTLY_WIDTH:
-            st.plotly_chart(fig, config={"displaylogo": False})
+        kw = dict(config={"displaylogo": False}) if _PLOTLY_WIDTH else dict(use_container_width=True)
+        if pick and _HAS_SELECT:
+            key = f"{page}|{fig.layout.title.text}|{st.session_state.nonce}"
+            fig.update_layout(clickmode="event+select", dragmode="zoom")
+            ev = st.plotly_chart(fig, key=key, on_select="rerun", selection_mode=("points",), **kw)
+            _handle(key, pick, fig, ev)
         else:
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, **kw)
 
 
 def dual(x, left, right, title, ltitle, rtitle, bars_left=False, xtitle="Tahun"):
     fig = make_subplots(specs=[[{"secondary_y": True}]])
+    cd = [[v] for v in x]
     for i, (n, y) in enumerate(left.items()):
         f = go.Bar if bars_left else go.Scatter
         kw = {} if bars_left else dict(mode="lines+markers")
-        fig.add_trace(f(x=x, y=y, name=n, marker_color=PAL[i], **kw), secondary_y=False)
+        fig.add_trace(f(x=x, y=y, name=n, marker_color=PAL[i], customdata=cd, **kw), secondary_y=False)
     for j, (n, y) in enumerate(right.items()):
-        fig.add_trace(go.Scatter(x=x, y=y, name=n, mode="lines+markers",
+        fig.add_trace(go.Scatter(x=x, y=y, name=n, mode="lines+markers", customdata=cd,
                                  marker_color=PAL[len(left) + j]), secondary_y=True)
     fig.update_yaxes(title_text=ltitle, secondary_y=False)
     fig.update_yaxes(title_text=rtitle, secondary_y=True, showgrid=False)
@@ -242,11 +248,40 @@ pool = pend[pend.Nama_Fakultas.isin(sel_fak)] if sel_fak else pend
 sel_prodi = st.sidebar.multiselect("Program Studi", sorted(pool.Nama_Prodi.unique()))
 
 
-def flt(df):
+# ------------------------------------------------- filter klik (cross-filter) ----
+# Seperti Power BI: klik batang/titik pada grafik -> seluruh halaman ikut terfilter.
+ss = st.session_state
+for k_, v_ in (("klik", {}), ("owner", {}), ("last", {}), ("nonce", 0)):
+    ss.setdefault(k_, v_)
+if ss.get("_page") != page:  # filter klik berlaku per halaman, seperti di Power BI
+    ss.klik, ss.owner, ss.last = {}, {}, {}
+    ss.nonce += 1
+    ss._page = page
+
+LABEL = {"Tahun": "Tahun", "Nama_Prodi": "Program Studi", "Nama_Jalur": "Jalur", "Gender": "Gender",
+         "Semester": "Semester", "Status_Akademik": "Status", "Tahun_Lulus": "Tahun Lulus",
+         "Kategori_Kelulusan": "Kategori Kelulusan", "Predikat_Kelulusan": "Predikat",
+         "Angkatan": "Angkatan"}
+_HAS_SELECT = "on_select" in inspect.signature(st.plotly_chart).parameters
+
+
+def _norm(v):
+    try:
+        f = float(v)
+        return str(int(f)) if f.is_integer() else str(f)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def flt(df, ex=()):
+    """Filter sidebar + filter klik. `ex` = kolom yang tidak difilter (grafik sumber klik)."""
     if sel_fak:
         df = df[df.Nama_Fakultas.isin(sel_fak)]
     if sel_prodi:
         df = df[df.Nama_Prodi.isin(sel_prodi)]
+    for col, vals in ss.klik.items():
+        if col in df.columns and col not in ex:
+            df = df[df[col].map(_norm).isin(vals)]
     return df
 
 
@@ -256,52 +291,113 @@ def no_data(df):
         st.stop()
 
 
+def filter_bar():
+    if ss.klik:
+        teks = " · ".join(f"**{LABEL.get(c, c)}**: {', '.join(v)}" for c, v in ss.klik.items())
+        c1, c2 = st.columns([6, 1])
+        c1.info(f"🔎 Filter dari klik grafik: {teks}")
+        if c2.button("Reset filter", key="reset_klik"):
+            ss.klik, ss.owner, ss.last = {}, {}, {}
+            ss.nonce += 1
+            st.rerun()
+    elif _HAS_SELECT:
+        st.caption("💡 Klik batang atau titik pada grafik untuk memfilter grafik lain di halaman ini.")
+
+
+def _handle(key, pick, fig, ev):
+    try:
+        pts = ev["selection"]["points"]
+    except (KeyError, TypeError):
+        pts = getattr(getattr(ev, "selection", None), "points", []) or []
+    vals = {c: set() for c in pick}
+    for pt in pts:
+        cd = pt.get("customdata")
+        if cd is None:
+            try:
+                cd = fig.data[pt["curve_number"]].customdata[pt.get("point_index", pt.get("point_number"))]
+            except Exception:
+                cd = None
+        if cd is None:
+            continue
+        if isinstance(cd, str) or not hasattr(cd, "__len__"):
+            cd = [cd]
+        for c, v in zip(pick, cd):
+            vals[c].add(_norm(v))
+    _apply(key, pick, vals, bool(pts))
+
+
+def _apply(key, pick, vals, any_selected):
+    sig = tuple((c, tuple(sorted(vals[c]))) for c in pick)
+    prev = ss.last.get(key)
+    if prev == sig:
+        return
+    ss.last[key] = sig
+    if prev is None and not any_selected:
+        return
+    for c in pick:
+        if vals[c]:
+            ss.klik[c] = sorted(vals[c])
+            ss.owner[c] = key
+        elif ss.owner.get(c) == key:
+            ss.klik.pop(c, None)
+            ss.owner.pop(c, None)
+    st.rerun()
+
+
 # ---------------------------------------------------------------- pages ----
 def overview():
     page_header("Overview Akademik")
+    filter_bar()
     p, a, l = flt(pend), flt(akad), flt(lulus)
     no_data(p)
     y = yearly(p)
-    s = sem_summary(a)
+    ya = year_summary(a)
     c = st.columns(4)
     kpi(c[0], "Total Pendaftar", y.Pendaftar.iloc[-1], GOAL["pendaftar"], num, y.Pendaftar)
     kpi(c[1], "Acceptance Rate", y.Acc.iloc[-1], GOAL["acc"], lambda v: num(v, 2), y.Acc, lower_better=True)
-    ya = year_summary(a)
     kpi(c[2], "Rata-Rata IPS", None, GOAL["ips"], lambda v: num(v, 2), ya.IPS)
     kpi(c[3], "Rata-Rata IPK", None, GOAL["ipk"], lambda v: num(v, 2), ya.IPK)
 
     c1, c2 = st.columns(2)
     with c1:
-        show(dual(y.index, {"Jumlah Pendaftar": y.Pendaftar},
-                  {"Jumlah Diterima": y.Diterima, "Jumlah Registrasi Ulang": y.Registrasi},
+        yt = yearly(flt(pend, ex=["Tahun"]))
+        show(dual(yt.index, {"Jumlah Pendaftar": yt.Pendaftar},
+                  {"Jumlah Diterima": yt.Diterima, "Jumlah Registrasi Ulang": yt.Registrasi},
                   "Tren Pendaftar, Penerimaan, dan Registrasi Ulang", "Pendaftar",
-                  "Diterima / Daftar ulang"))
+                  "Diterima / Daftar ulang"), pick=["Tahun"])
     with c2:
+        s = sem_summary(flt(akad, ex=["Semester"]))
         fig = go.Figure()
         for n, col in (("Rata-rata IPS", "IPS"), ("Rata-rata IPK", "IPK")):
-            fig.add_scatter(x=s.Semester, y=s[col], name=n, mode="lines+markers")
+            fig.add_scatter(x=s.Semester, y=s[col], name=n, mode="lines+markers",
+                            customdata=[[v] for v in s.Semester])
         fig.update_xaxes(categoryorder="array", categoryarray=order(s), tickangle=-45)
-        show(style(fig, "Rata-Rata IPS & Rata-Rata IPK per Semester"))
+        show(style(fig, "Rata-Rata IPS & Rata-Rata IPK per Semester"), pick=["Semester"])
     c3, c4 = st.columns(2)
     with c3:
-        st_ = a.groupby(["Urutan", "Semester", "Status_Akademik"], as_index=False).Mahasiswa.sum()
+        a2 = flt(akad, ex=["Semester", "Status_Akademik"])
+        st_ = a2.groupby(["Urutan", "Semester", "Status_Akademik"], as_index=False).Mahasiswa.sum()
         fig = px.line(st_.sort_values("Urutan"), x="Semester", y="Mahasiswa",
-                      color="Status_Akademik", markers=True,
+                      color="Status_Akademik", markers=True, custom_data=["Semester", "Status_Akademik"],
                       category_orders={"Semester": order(st_)})
         fig.update_xaxes(tickangle=-45)
-        show(style(fig, "Jumlah Mahasiswa menurut Status Akademik"))
+        show(style(fig, "Jumlah Mahasiswa menurut Status Akademik"), pick=["Semester", "Status_Akademik"])
     with c4:
-        k = l.groupby(["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
-        fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True)
-        fig.update_xaxes(type="category")
+        k = flt(lulus, ex=["Tahun_Lulus", "Kategori_Kelulusan"]).groupby(
+            ["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
+        fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True,
+                      custom_data=["Tahun_Lulus", "Kategori_Kelulusan"])
+        fig.update_xaxes(type="category", title_text="Tahun Lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
-        show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"))
+        show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Kategori_Kelulusan"])
 
 
 def mendaftar():
     page_header("Mahasiswa Mendaftar")
     yrs = pick_years("Tahun pendaftaran", pend.Tahun.unique(), "y1")
-    p = flt(pend)[lambda d: d.Tahun.isin(yrs)]
+    filter_bar()
+    P = pend[pend.Tahun.isin(yrs)]
+    p = flt(P)
     no_data(p)
     y = yearly(p)
     c = st.columns(4)
@@ -312,22 +408,25 @@ def mendaftar():
 
     c1, c2 = st.columns(2)
     with c1:
-        show(dual(y.index, {"Jumlah Pendaftar": y.Pendaftar},
-                  {"Jumlah Diterima": y.Diterima, "Jumlah Registrasi Ulang": y.Registrasi},
+        yt = yearly(flt(P, ex=["Tahun"]))
+        show(dual(yt.index, {"Jumlah Pendaftar": yt.Pendaftar},
+                  {"Jumlah Diterima": yt.Diterima, "Jumlah Registrasi Ulang": yt.Registrasi},
                   "Tren Pendaftar, Penerimaan, dan Registrasi Ulang", "Pendaftar",
-                  "Diterima / Daftar ulang"))
+                  "Diterima / Daftar ulang"), pick=["Tahun"])
     with c2:
-        t = p.groupby(["Tahun", "Nama_Prodi"], as_index=False).Pendaftar.sum()
+        t = flt(P, ex=["Tahun", "Nama_Prodi"]).groupby(["Tahun", "Nama_Prodi"], as_index=False).Pendaftar.sum()
         if not sel_prodi:
             top = t.groupby("Nama_Prodi").Pendaftar.sum().nlargest(8).index
             t = t[t.Nama_Prodi.isin(top)]
-        fig = px.line(t, x="Tahun", y="Pendaftar", color="Nama_Prodi", markers=True)
+        fig = px.line(t, x="Tahun", y="Pendaftar", color="Nama_Prodi", markers=True,
+                      custom_data=["Tahun", "Nama_Prodi"])
         fig.update_xaxes(type="category")
-        show(style(fig, "Jumlah Pendaftar per Program Studi" + ("" if sel_prodi else " (8 teratas)")))
+        show(style(fig, "Jumlah Pendaftar per Program Studi" + ("" if sel_prodi else " (8 teratas)")),
+             pick=["Tahun", "Nama_Prodi"])
 
     c3, c4 = st.columns(2)
     with c3:
-        q = flt(prov)[lambda d: d.Tahun.isin(yrs)]
+        q = flt(prov[prov.Tahun.isin(yrs)])
         g = q.groupby(["Nama_Provinsi", "Status_Seleksi"], as_index=False).Pendaftar.sum()
         top = g.groupby("Nama_Provinsi").Pendaftar.sum().nlargest(12).index
         g = g[g.Nama_Provinsi.isin(top)].assign(Status=lambda d: d.Status_Seleksi.map(LBL_SELEKSI))
@@ -335,14 +434,14 @@ def mendaftar():
         fig.update_yaxes(categoryorder="total ascending")
         show(style(fig, "Top 12 Asal Provinsi Pendaftar"))
     with c4:
-        q = flt(sekolah)[lambda d: d.Tahun.isin(yrs)]
+        q = flt(sekolah[sekolah.Tahun.isin(yrs)])
         g = q.groupby(["Nama_Sekolah", "Status_Registrasi"], as_index=False).Pendaftar.sum()
         top = g.groupby("Nama_Sekolah").Pendaftar.sum().nlargest(12).index
         g = g[g.Nama_Sekolah.isin(top)].assign(Status=lambda d: d.Status_Registrasi.map(LBL_REG))
         fig = px.bar(g, y="Nama_Sekolah", x="Pendaftar", color="Status", orientation="h")
         fig.update_yaxes(categoryorder="total ascending")
         show(style(fig, "Top 12 Asal Sekolah Pendaftar"))
-    q = flt(desil)[lambda d: d.Tahun.isin(yrs)]
+    q = flt(desil[desil.Tahun.isin(yrs)])
     g = q.groupby(["Desil", "Gender"], as_index=False).Pendaftar.sum()
     fig = px.bar(g, x="Desil", y="Pendaftar", color="Gender", barmode="group")
     fig.update_xaxes(type="category")
@@ -352,6 +451,7 @@ def mendaftar():
 def prodi_jalur():
     page_header("Mendaftar: Program Studi & Jalur Masuk")
     yrs = pick_years("Tahun pendaftaran", pend.Tahun.unique(), "y2")
+    filter_bar()
     base = pend[pend.Tahun.isin(yrs)]
     p = flt(base)
     no_data(p)
@@ -359,7 +459,7 @@ def prodi_jalur():
     def singkat(j):
         return "SNBP" if "Prestasi" in j else "SNBT" if "Tes" in j else "SM" if "Mandiri" in j else j
     urut = {"SNBP": 0, "SNBT": 1, "SM": 2}
-    jalur = sorted(p.Nama_Jalur.unique(), key=lambda j: urut.get(singkat(j), 9))
+    jalur = sorted(base.Nama_Jalur.unique(), key=lambda j: urut.get(singkat(j), 9))
     yy = yearly(p[p.Tahun == latest])
     cols = st.columns(len(jalur) + 1)
     kpi(cols[0], "Acceptance Rate", yy.Acc.iloc[-1], GOAL["acc"], lambda v: num(v, 2), lower_better=True)
@@ -376,42 +476,48 @@ def prodi_jalur():
                    "Distribusi Penerimaan Mahasiswa berdasarkan Jalur (registrasi ulang)"))
     with c2:
         # rata-rata acceptance rate per prodi (rata-rata dari angka tiap tahun)
-        t = p.assign(D=p.Pendaftar * (p.Status_Seleksi == 1)).groupby(
+        q = flt(base, ex=["Nama_Prodi"])
+        t = q.assign(D=q.Pendaftar * (q.Status_Seleksi == 1)).groupby(
             ["Nama_Prodi", "Tahun"], as_index=False)[["Pendaftar", "D"]].sum()
         t["Acc"] = t.D / t.Pendaftar
         pr = t.groupby("Nama_Prodi", as_index=False).Acc.mean().sort_values("Acc", ascending=False)
         itb = yearly(base).Acc.mean()
-        fig = px.bar(pr, x="Nama_Prodi", y="Acc")
+        fig = px.bar(pr, x="Nama_Prodi", y="Acc", custom_data=["Nama_Prodi"])
         fig.add_hline(y=itb, line_dash="dash", line_color=PAL[1],
                       annotation_text=f"Rata-rata ITB {itb:.3f}")
         fig.update_xaxes(tickangle=-60)
-        show(style(fig, "Acceptance Rate Program Studi (rata-rata per tahun)"))
+        show(style(fig, "Acceptance Rate Program Studi (rata-rata per tahun)"), pick=["Nama_Prodi"])
 
     # acceptance rate & nilai per prodi x jalur
-    t = p.assign(D=p.Pendaftar * (p.Status_Seleksi == 1)).groupby(
+    q = flt(base, ex=["Nama_Prodi", "Nama_Jalur"])
+    t = q.assign(D=q.Pendaftar * (q.Status_Seleksi == 1)).groupby(
         ["Nama_Prodi", "Nama_Jalur", "Tahun"], as_index=False)[["Pendaftar", "D"]].sum()
     t["Acc"] = t.D / t.Pendaftar
     pj = t.groupby(["Nama_Prodi", "Nama_Jalur"], as_index=False).Acc.mean()
     tb = base.assign(D=base.Pendaftar * (base.Status_Seleksi == 1)).groupby(
         ["Nama_Jalur", "Tahun"], as_index=False)[["Pendaftar", "D"]].sum()
     itb_j = (tb.D / tb.Pendaftar).groupby(tb.Nama_Jalur).mean()
-    fig = px.bar(pj, x="Nama_Prodi", y="Acc", color="Nama_Jalur", barmode="group")
+    fig = px.bar(pj, x="Nama_Prodi", y="Acc", color="Nama_Jalur", barmode="group",
+                 custom_data=["Nama_Prodi", "Nama_Jalur"])
     for i, j in enumerate(sorted(pj.Nama_Jalur.unique())):
         if j in itb_j:
             fig.add_hline(y=itb_j[j], line_dash="dot", line_color=PAL[i % len(PAL)])
     fig.update_xaxes(tickangle=-60)
-    show(style(fig, "Acceptance Rate Jalur Masuk per Program Studi (garis putus = rata-rata ITB per jalur)", 450))
+    show(style(fig, "Acceptance Rate Jalur Masuk per Program Studi (garis putus = rata-rata ITB per jalur)", 450),
+         pick=["Nama_Prodi", "Nama_Jalur"])
 
-    n = p.groupby(["Nama_Prodi", "Nama_Jalur"], as_index=False)[["SumNilai", "NNilai"]].sum()
+    n = q.groupby(["Nama_Prodi", "Nama_Jalur"], as_index=False)[["SumNilai", "NNilai"]].sum()
     n = n[n.NNilai > 0].assign(Nilai=lambda d: d.SumNilai / d.NNilai)
     nb = base.groupby("Nama_Jalur")[["SumNilai", "NNilai"]].sum()
     itb_n = (nb.SumNilai / nb.NNilai.where(nb.NNilai > 0))
-    fig = px.bar(n, x="Nama_Prodi", y="Nilai", color="Nama_Jalur", barmode="group")
+    fig = px.bar(n, x="Nama_Prodi", y="Nilai", color="Nama_Jalur", barmode="group",
+                 custom_data=["Nama_Prodi", "Nama_Jalur"])
     for i, j in enumerate(sorted(n.Nama_Jalur.unique())):
         if j in itb_n and pd.notna(itb_n[j]):
             fig.add_hline(y=itb_n[j], line_dash="dot", line_color=PAL[i % len(PAL)])
     fig.update_xaxes(tickangle=-60)
-    show(style(fig, "Rata-Rata Nilai Seleksi per Jalur Masuk dan Program Studi", 450))
+    show(style(fig, "Rata-Rata Nilai Seleksi per Jalur Masuk dan Program Studi", 450),
+         pick=["Nama_Prodi", "Nama_Jalur"])
 
 
 def aktif_filters():
@@ -422,7 +528,10 @@ def aktif_filters():
 def aktif():
     page_header("Mahasiswa Aktif")
     yrs = aktif_filters()
-    a = flt(akad)[lambda d: d.Tahun_Akademik.isin(yrs)]
+    filter_bar()
+    A = akad[akad.Tahun_Akademik.isin(yrs)]
+    DT = ditempuh[ditempuh.Tahun_Akademik.isin(yrs)]
+    a = flt(A)
     no_data(a)
     s = sem_summary(a)
     last = s.iloc[-1]
@@ -437,35 +546,39 @@ def aktif():
 
     c1, c2 = st.columns(2)
     with c1:
+        s2 = sem_summary(flt(A, ex=["Semester"]))
         fig = go.Figure()
         for n, col in (("Rata-rata IPS", "IPS"), ("Rata-rata IPK", "IPK")):
-            fig.add_scatter(x=s.Semester, y=s[col], name=n, mode="lines+markers")
-        fig.update_xaxes(categoryorder="array", categoryarray=order(s), tickangle=-45)
-        show(style(fig, "Rata-Rata IPS & IPK per Semester"))
+            fig.add_scatter(x=s2.Semester, y=s2[col], name=n, mode="lines+markers",
+                            customdata=[[v] for v in s2.Semester])
+        fig.update_xaxes(categoryorder="array", categoryarray=order(s2), tickangle=-45)
+        show(style(fig, "Rata-Rata IPS & IPK per Semester"), pick=["Semester"])
     with c2:
-        t = a.groupby(["Urutan", "Semester", "Nama_Prodi"], as_index=False)[["SumIPS", "NIPS"]].sum()
+        a2 = flt(A, ex=["Semester", "Nama_Prodi"])
+        t = a2.groupby(["Urutan", "Semester", "Nama_Prodi"], as_index=False)[["SumIPS", "NIPS"]].sum()
         t["IPS"] = t.SumIPS / t.NIPS
         if not sel_prodi:
-            top = a.groupby("Nama_Prodi").Mahasiswa.sum().nlargest(8).index
+            top = a2.groupby("Nama_Prodi").Mahasiswa.sum().nlargest(8).index
             t = t[t.Nama_Prodi.isin(top)]
         fig = px.line(t.sort_values("Urutan"), x="Semester", y="IPS", color="Nama_Prodi",
-                      markers=True, category_orders={"Semester": order(t)})
+                      markers=True, custom_data=["Semester", "Nama_Prodi"], category_orders={"Semester": order(t)})
         fig.update_xaxes(tickangle=-45)
-        show(style(fig, "Rata-Rata IPS per Program Studi" + ("" if sel_prodi else " (8 prodi terbesar)")))
+        show(style(fig, "Rata-Rata IPS per Program Studi" + ("" if sel_prodi else " (8 prodi terbesar)")),
+             pick=["Semester", "Nama_Prodi"])
 
     c3, c4 = st.columns(2)
     with c3:
-        d = flt(ditempuh)[lambda d: d.Tahun_Akademik.isin(yrs)]
+        d = flt(DT)
         t = d.groupby(["Urutan", "Semester", "Jumlah_Semester_Ditempuh"], as_index=False)[
             ["SumIPS", "NIPS"]].sum()
         t["IPS"] = t.SumIPS / t.NIPS
         t["Semester ditempuh"] = t.Jumlah_Semester_Ditempuh.astype(str)
         fig = px.line(t.sort_values("Urutan"), x="Semester", y="IPS", color="Semester ditempuh",
-                      category_orders={"Semester": order(t)})
+                      markers=True, category_orders={"Semester": order(t)})
         fig.update_xaxes(tickangle=-45)
         show(style(fig, "Rata-Rata IPS menurut Jumlah Semester Ditempuh"))
     with c4:
-        q = flt(ips_dist)[lambda d: d.Tahun_Akademik.isin(yrs)]
+        q = flt(ips_dist[ips_dist.Tahun_Akademik.isin(yrs)])
         g = q.groupby("IPS_Bin", as_index=False).Mahasiswa.sum().sort_values("IPS_Bin")
         fig = px.area(g, x="IPS_Bin", y="Mahasiswa")
         fig.update_xaxes(title_text="Indeks Prestasi Semester (IPS)")
@@ -474,16 +587,18 @@ def aktif():
 
     c5, c6 = st.columns([3, 2])
     with c5:
-        g = a.groupby("Nama_Prodi", as_index=False)[["SumIPS", "NIPS", "SumSKSBelum", "Mahasiswa"]].sum()
+        a3 = flt(A, ex=["Nama_Prodi"])
+        g = a3.groupby("Nama_Prodi", as_index=False)[["SumIPS", "NIPS", "SumSKSBelum", "Mahasiswa"]].sum()
         g["IPS"] = g.SumIPS / g.NIPS
         g["SKS_Belum_Lulus"] = g.SumSKSBelum
         fig = px.scatter(g, x="SKS_Belum_Lulus", y="IPS", color="Nama_Prodi", size="Mahasiswa",
-                         size_max=22)
+                         size_max=22, custom_data=["Nama_Prodi"])
         fig.update_xaxes(title_text="Jumlah SKS belum lulus")
         fig.update_yaxes(title_text="Rata-rata IPS")
-        show(style(fig, "Relasi SKS Belum Lulus terhadap IPS per Prodi", 460, legend="right"))
+        show(style(fig, "Relasi SKS Belum Lulus terhadap IPS per Prodi", 460, legend="right"),
+             pick=["Nama_Prodi"])
     with c6:
-        d = flt(ditempuh)
+        d = flt(DT)
         d = d[d.Semester == last.Semester]
         g = d.groupby("Jumlah_Semester_Ditempuh", as_index=False).Mahasiswa.sum()
         g["Jumlah_Semester_Ditempuh"] = g.Jumlah_Semester_Ditempuh.astype(str)
@@ -494,48 +609,69 @@ def aktif():
 def status():
     page_header("Mahasiswa Aktif: Status Akademik")
     yrs = aktif_filters()
-    a = flt(akad)[lambda d: d.Tahun_Akademik.isin(yrs)]
+    filter_bar()
+    A = akad[akad.Tahun_Akademik.isin(yrs)]
+    a = flt(A)
     no_data(a)
-    t = a.groupby(["Urutan", "Semester", "Status_Akademik"], as_index=False).Mahasiswa.sum()
+    a1 = flt(A, ex=["Semester", "Status_Akademik"])
+    t = a1.groupby(["Urutan", "Semester", "Status_Akademik"], as_index=False).Mahasiswa.sum()
     fig = px.bar(t.sort_values("Urutan"), y="Semester", x="Mahasiswa", color="Status_Akademik",
-                 orientation="h",
+                 orientation="h", custom_data=["Semester", "Status_Akademik"],
                  category_orders={"Semester": order(t)[::-1]})
     fig.update_layout(barnorm="percent")
     fig.update_xaxes(title_text="Persentase mahasiswa (%)")
-    show(style(fig, "Persentase Status Akademik Mahasiswa", 460))
+    show(style(fig, "Persentase Status Akademik Mahasiswa", 460), pick=["Semester", "Status_Akademik"])
 
     statuses = sorted(a.Status_Akademik.unique())
     pilih = st.selectbox("Status yang dianalisis", statuses,
                          index=statuses.index("Cuti") if "Cuti" in statuses else 0)
     c1, c2 = st.columns([3, 2])
     with c1:
-        g = a[a.Status_Akademik == pilih].groupby(["Nama_Prodi", "Semester"], as_index=False).Mahasiswa.sum()
+        a2 = flt(A, ex=["Nama_Prodi"])
+        g = a2[a2.Status_Akademik == pilih].groupby(["Nama_Prodi", "Semester"], as_index=False).Mahasiswa.sum()
         g = g.groupby("Nama_Prodi", as_index=False).Mahasiswa.mean().sort_values("Mahasiswa", ascending=False)
-        fig = px.bar(g, x="Nama_Prodi", y="Mahasiswa")
-        fig.add_hline(y=g.Mahasiswa.mean(), line_dash="dash", line_color=PAL[1],
-                      annotation_text=f"Rata-rata {g.Mahasiswa.mean():.1f}")
+        fig = px.bar(g, x="Nama_Prodi", y="Mahasiswa", custom_data=["Nama_Prodi"])
+        if len(g):
+            fig.add_hline(y=g.Mahasiswa.mean(), line_dash="dash", line_color=PAL[1],
+                          annotation_text=f"Rata-rata {g.Mahasiswa.mean():.1f}")
         fig.update_xaxes(tickangle=-60)
         fig.update_yaxes(title_text="Rata-rata mahasiswa per semester")
-        show(style(fig, f"Distribusi Mahasiswa {pilih} per Prodi (rata-rata per semester)", 460))
+        show(style(fig, f"Distribusi Mahasiswa {pilih} per Prodi (rata-rata per semester)", 460),
+             pick=["Nama_Prodi"])
     with c2:
         g = a[a.Status_Akademik == pilih].groupby("Nama_Prodi", as_index=False).Mahasiswa.sum()
         st.metric(f"Total mahasiswa-semester berstatus {pilih}", num(g.Mahasiswa.sum()), border=True)
         st.caption("Satu mahasiswa dihitung satu kali per semester.")
-    pv = (a[a.Status_Akademik == pilih]
+    a4 = flt(A, ex=["Angkatan"])
+    pv = (a4[a4.Status_Akademik == pilih]
           .pivot_table(index="Angkatan", columns="Semester", values="Mahasiswa",
                        aggfunc="sum")
-          .reindex(columns=order(a)).dropna(axis=1, how="all"))
+          .reindex(columns=order(a4)).dropna(axis=1, how="all"))
     pv.index = pv.index.astype(str)
     pv.loc["Total"] = pv.sum()
     with st.container(border=True):
         st.subheader(f"Distribusi Mahasiswa {pilih} per Angkatan")
-        st.dataframe(pv.fillna(0).astype(int).replace(0, pd.NA), width="stretch")
+        tbl = pv.fillna(0).astype(int).replace(0, pd.NA)
+        if "on_select" in inspect.signature(st.dataframe).parameters:
+            key = f"{page}|pivot|{ss.nonce}"
+            ev = st.dataframe(tbl, width="stretch", key=key, on_select="rerun",
+                              selection_mode="multi-row")
+            try:
+                rows = ev["selection"]["rows"]
+            except (KeyError, TypeError):
+                rows = []
+            angk = {str(tbl.index[i]) for i in rows if str(tbl.index[i]) != "Total"}
+            _apply(key, ["Angkatan"], {"Angkatan": {_norm(v) for v in angk}}, bool(angk))
+        else:
+            st.dataframe(tbl, width="stretch")
 
 
 def lulusan():
     page_header("Mahasiswa Lulusan")
     yrs = pick_years("Tahun lulus", lulus.Tahun_Lulus.unique(), "tl")
-    l = flt(lulus)[lambda d: d.Tahun_Lulus.isin(yrs)]
+    filter_bar()
+    L = lulus[lulus.Tahun_Lulus.isin(yrs)]
+    l = flt(L)
     no_data(l)
     g = l.groupby("Tahun_Lulus")
     med_ipk, med_ms = g.IPK_Lulus.median(), g.Masa_Studi_Bulan.median()
@@ -548,38 +684,46 @@ def lulusan():
     kpi(c[3], "Persentase Lulus Predikat Summa-Magna Cumlaude", pred.iloc[-1],
         GOAL["predikat"], pct, pred)
 
-    avg = g[["Masa_Studi_Bulan", "Jumlah_Semester_Ditempuh", "IPK_Lulus"]].mean()
+    avg = flt(L, ex=["Tahun_Lulus"]).groupby("Tahun_Lulus")[
+        ["Masa_Studi_Bulan", "Jumlah_Semester_Ditempuh", "IPK_Lulus"]].mean()
     c1, c2 = st.columns(2)
     with c1:
         show(dual(avg.index, {"Rata-rata masa studi (bulan)": avg.Masa_Studi_Bulan},
                   {"Rata-rata semester lulus": avg.Jumlah_Semester_Ditempuh},
                   "Tren Rata-Rata Masa Studi dan Semester Lulus", "Bulan", "Semester",
-                  xtitle="Tahun Lulus"))
+                  xtitle="Tahun Lulus"), pick=["Tahun_Lulus"])
     with c2:
-        fig = px.line(avg.reset_index(), x="Tahun_Lulus", y="IPK_Lulus", markers=True)
-        fig.update_xaxes(type="category")
-        show(style(fig, "Tren Rata-Rata IPK Lulusan"))
+        fig = px.line(avg.reset_index(), x="Tahun_Lulus", y="IPK_Lulus", markers=True,
+                      custom_data=["Tahun_Lulus"])
+        fig.update_xaxes(type="category", title_text="Tahun Lulus")
+        fig.update_yaxes(title_text="Rata-rata IPK")
+        show(style(fig, "Tren Rata-Rata IPK Lulusan"), pick=["Tahun_Lulus"])
     c3, c4 = st.columns(2)
     with c3:
-        k = l.groupby(["Tahun_Lulus", "Predikat_Kelulusan"], as_index=False).size()
-        fig = px.line(k, x="Tahun_Lulus", y="size", color="Predikat_Kelulusan", markers=True)
-        fig.update_xaxes(type="category")
+        k = flt(L, ex=["Tahun_Lulus", "Predikat_Kelulusan"]).groupby(
+            ["Tahun_Lulus", "Predikat_Kelulusan"], as_index=False).size()
+        fig = px.line(k, x="Tahun_Lulus", y="size", color="Predikat_Kelulusan", markers=True,
+                      custom_data=["Tahun_Lulus", "Predikat_Kelulusan"])
+        fig.update_xaxes(type="category", title_text="Tahun Lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
-        show(style(fig, "Distribusi Predikat Kelulusan Mahasiswa"))
+        show(style(fig, "Distribusi Predikat Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Predikat_Kelulusan"])
     with c4:
-        k = l.groupby(["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
-        fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True)
-        fig.update_xaxes(type="category")
+        k = flt(L, ex=["Tahun_Lulus", "Kategori_Kelulusan"]).groupby(
+            ["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
+        fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True,
+                      custom_data=["Tahun_Lulus", "Kategori_Kelulusan"])
+        fig.update_xaxes(type="category", title_text="Tahun Lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
-        show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"))
-    pr = l.groupby("Nama_Prodi", as_index=False).agg(
+        show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Kategori_Kelulusan"])
+    pr = flt(L, ex=["Nama_Prodi"]).groupby("Nama_Prodi", as_index=False).agg(
         Masa_Studi=("Masa_Studi_Bulan", "mean"), IPK=("IPK_Lulus", "mean"),
         Lulusan=("IPK_Lulus", "size"))
     fig = px.scatter(pr, x="Masa_Studi", y="IPK", color="Nama_Prodi", size="Lulusan", size_max=22,
-                     hover_name="Nama_Prodi")
+                     hover_name="Nama_Prodi", custom_data=["Nama_Prodi"])
     fig.update_xaxes(title_text="Rata-rata masa studi (bulan)")
     fig.update_yaxes(title_text="Rata-rata IPK")
-    show(style(fig, "Hubungan Masa Studi x IPK Lulusan per Program Studi", 520, legend="right"))
+    show(style(fig, "Hubungan Masa Studi x IPK Lulusan per Program Studi", 520, legend="right"),
+         pick=["Nama_Prodi"])
 
 
 {"Overview": overview, "Mahasiswa Mendaftar": mendaftar,
