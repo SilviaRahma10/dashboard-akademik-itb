@@ -76,6 +76,12 @@ pend, prov, sekolah, desil = (D["pendaftar"], D["pendaftar_provinsi"],
                               D["pendaftar_sekolah"], D["pendaftar_desil"])
 akad, ips_dist, ditempuh, lulus = D["akademik"], D["akademik_ips"], D["akademik_ditempuh"], D["lulusan"]
 
+# Warna tetap per program studi (urut abjad), dipakai di semua grafik yang memakai legenda prodi.
+_PRODI = sorted(set(pend.Nama_Prodi) | set(akad.Nama_Prodi) | set(lulus.Nama_Prodi))
+_PRODI_PAL = list(dict.fromkeys(px.colors.qualitative.Dark24 + px.colors.qualitative.Light24
+                                + px.colors.qualitative.Alphabet))
+PRODI_COLOR = {n: _PRODI_PAL[i % len(_PRODI_PAL)] for i, n in enumerate(_PRODI)}
+
 for df in (akad, ips_dist, ditempuh):
     df["Semester"] = df["Tahun_Akademik"].astype(str) + " " + df["Jenis_Semester"].astype(str)
 
@@ -114,14 +120,77 @@ def kpi(col, label, value, goal=None, fmt=num, series=None, lower_better=False):
         # sesuai arah yang baik (High is good / Low is good), "-" bila belum mencapai goal.
         diff = (goal - value) / goal if lower_better else (value - goal) / goal
         d = float(Decimal(str(diff * 100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-        delta = f"{d:+.2f}% vs goal {fmt(goal)}".replace("+-", "-")
+        delta = f"{d:+.2f}".replace("+-", "-").replace(".", ",") + f"% vs goal {fmt(goal)}"
     kw = dict(delta=delta, delta_color="normal", border=True)
     if _HAS_SPARK and series is not None and len(series) > 1:
         kw.update(chart_data=list(series), chart_type="line")
     col.metric(label, fmt(value), **kw)
 
 
+# Warna tetap untuk setiap kategori, supaya kategori yang sama berwarna sama di semua halaman.
+CMAP = {
+    "Aktif": "#1f5fa8", "Cuti": "#e07b00", "DO": "#c0392b", "Non-aktif": "#6b7280",
+    "Lebih Awal": "#2a9d8f", "Tepat Waktu": "#1f5fa8", "Terlambat": "#c0392b",
+    "Summa Cum Laude": "#7a5ea8", "Magna Cum Laude": "#1f5fa8", "Cum Laude": "#2a9d8f",
+    "Tanpa Predikat": "#9ca3af",
+    "Diterima": "#1f5fa8", "Tidak diterima": "#9ec5e8",
+    "Laki-laki": "#1f5fa8", "Perempuan": "#d6619a",
+    "Rata-rata IPS": "#1f5fa8", "Rata-rata IPK": "#e07b00",
+}
+
+
+def color_for(name):
+    name = str(name or "")
+    if name in PRODI_COLOR:  # setiap prodi punya warna tetap di semua grafik
+        return PRODI_COLOR[name]
+    if name in CMAP:
+        return CMAP[name]
+    if "Prestasi" in name:   # SNBP
+        return "#1f5fa8"
+    if "Tes" in name:        # SNBT
+        return "#e07b00"
+    if "Mandiri" in name:    # SM
+        return "#2a9d8f"
+    return None
+
+
+# Nama kolom mentah -> label yang dibaca pengguna (sumbu dan tooltip).
+LBL_AX = {"Kategori_Kelulusan": "Kategori", "Predikat_Kelulusan": "Predikat",
+          "Status_Akademik": "Status", "SKS_Belum_Lulus": "Jumlah SKS belum lulus",
+          "Nama_Provinsi": "Provinsi", "Nama_Sekolah": "Asal sekolah", "Nama_Prodi": "Program studi",
+          "Nama_Jalur": "Jalur", "Tahun_Lulus": "Tahun lulus", "Masa_Studi": "Rata-rata masa studi (bulan)",
+          "IPS_Bin": "IPS", "Pendaftar": "Jumlah pendaftar", "Mahasiswa": "Jumlah mahasiswa",
+          "Lulusan": "Jumlah lulusan", "Nilai": "Rata-rata nilai seleksi", "Acc": "Acceptance rate",
+          "IPS": "Rata-rata IPS", "IPK": "Rata-rata IPK", "size": "Jumlah mahasiswa",
+          "Tahun": "Tahun", "Desil": "Desil", "Semester": "Semester"}
+
+
+def _polish(fig):
+    # warna konsisten
+    for t in fig.data:
+        if isinstance(t, go.Pie):
+            labels = list(t.labels) if t.labels is not None else []
+            t.marker.colors = [color_for(l) or PAL[i % len(PAL)] for i, l in enumerate(labels)]
+            continue
+        c = color_for(t.name)
+        if c:
+            t.marker.color = c
+            if hasattr(t, "line") and t.line is not None:
+                t.line.color = c
+        # tooltip memakai label yang rapi
+        if getattr(t, "hovertemplate", None):
+            h = t.hovertemplate
+            for k in sorted(LBL_AX, key=len, reverse=True):
+                h = h.replace(f"{k}=", f"{LBL_AX[k]}=")
+            t.hovertemplate = h
+    fig.for_each_xaxis(lambda a: a.update(title_text=LBL_AX.get(a.title.text, a.title.text)))
+    fig.for_each_yaxis(lambda a: a.update(title_text=LBL_AX.get(a.title.text, a.title.text)))
+    # format angka Indonesia: koma desimal, titik ribuan (sama dengan kartu KPI)
+    fig.update_layout(separators=",.", font=dict(size=12))
+
+
 def style(fig, title, h=400, legend="top"):
+    _polish(fig)
     right = legend == "right"
     title_cfg = dict(text=title, font=dict(size=15), x=0, xanchor="left", y=1, yanchor="top",
                      yref="container", pad=dict(t=14, l=4))
@@ -148,7 +217,7 @@ def style(fig, title, h=400, legend="top"):
         if len(names) > 1:
             rows = max(1, -(-sum(len(n) + 6 for n in names) // 80))  # perkiraan baris legenda
     fig.update_layout(title=title_cfg,
-                      height=h + 24 * max(rows - 1, 0),
+                      height=h,
                       template="plotly_white", colorway=PAL,
                       margin=dict(l=10, r=10, t=62 + 26 * rows, b=10),
                       legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0,
@@ -387,7 +456,7 @@ def overview():
             ["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
         fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True,
                       custom_data=["Tahun_Lulus", "Kategori_Kelulusan"])
-        fig.update_xaxes(type="category", title_text="Tahun Lulus")
+        fig.update_xaxes(type="category", title_text="Tahun lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
         show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Kategori_Kelulusan"])
 
@@ -484,7 +553,7 @@ def prodi_jalur():
         itb = yearly(base).Acc.mean()
         fig = px.bar(pr, x="Nama_Prodi", y="Acc", custom_data=["Nama_Prodi"])
         fig.add_hline(y=itb, line_dash="dash", line_color=PAL[1],
-                      annotation_text=f"Rata-rata ITB {itb:.3f}")
+                      annotation_text=f"Rata-rata ITB {num(itb, 3)}")
         fig.update_xaxes(tickangle=-60)
         show(style(fig, "Acceptance Rate Program Studi (rata-rata per tahun)"), pick=["Nama_Prodi"])
 
@@ -501,7 +570,7 @@ def prodi_jalur():
                  custom_data=["Nama_Prodi", "Nama_Jalur"])
     for i, j in enumerate(sorted(pj.Nama_Jalur.unique())):
         if j in itb_j:
-            fig.add_hline(y=itb_j[j], line_dash="dot", line_color=PAL[i % len(PAL)])
+            fig.add_hline(y=itb_j[j], line_dash="dot", line_color=color_for(j) or PAL[i % len(PAL)])
     fig.update_xaxes(tickangle=-60)
     show(style(fig, "Acceptance Rate Jalur Masuk per Program Studi (garis putus = rata-rata ITB per jalur)", 450),
          pick=["Nama_Prodi", "Nama_Jalur"])
@@ -514,7 +583,7 @@ def prodi_jalur():
                  custom_data=["Nama_Prodi", "Nama_Jalur"])
     for i, j in enumerate(sorted(n.Nama_Jalur.unique())):
         if j in itb_n and pd.notna(itb_n[j]):
-            fig.add_hline(y=itb_n[j], line_dash="dot", line_color=PAL[i % len(PAL)])
+            fig.add_hline(y=itb_n[j], line_dash="dot", line_color=color_for(j) or PAL[i % len(PAL)])
     fig.update_xaxes(tickangle=-60)
     show(style(fig, "Rata-Rata Nilai Seleksi per Jalur Masuk dan Program Studi", 450),
          pick=["Nama_Prodi", "Nama_Jalur"])
@@ -552,7 +621,7 @@ def aktif():
             fig.add_scatter(x=s2.Semester, y=s2[col], name=n, mode="lines+markers",
                             customdata=[[v] for v in s2.Semester])
         fig.update_xaxes(categoryorder="array", categoryarray=order(s2), tickangle=-45)
-        show(style(fig, "Rata-Rata IPS & IPK per Semester"), pick=["Semester"])
+        show(style(fig, "Rata-Rata IPS & Rata-Rata IPK per Semester"), pick=["Semester"])
     with c2:
         a2 = flt(A, ex=["Semester", "Nama_Prodi"])
         t = a2.groupby(["Urutan", "Semester", "Nama_Prodi"], as_index=False)[["SumIPS", "NIPS"]].sum()
@@ -633,7 +702,7 @@ def status():
         fig = px.bar(g, x="Nama_Prodi", y="Mahasiswa", custom_data=["Nama_Prodi"])
         if len(g):
             fig.add_hline(y=g.Mahasiswa.mean(), line_dash="dash", line_color=PAL[1],
-                          annotation_text=f"Rata-rata {g.Mahasiswa.mean():.1f}")
+                          annotation_text=f"Rata-rata {num(g.Mahasiswa.mean(), 1)}")
         fig.update_xaxes(tickangle=-60)
         fig.update_yaxes(title_text="Rata-rata mahasiswa per semester")
         show(style(fig, f"Distribusi Mahasiswa {pilih} per Prodi (rata-rata per semester)", 460),
@@ -650,7 +719,8 @@ def status():
     pv.index = pv.index.astype(str)
     pv.loc["Total"] = pv.sum()
     with st.container(border=True):
-        st.subheader(f"Distribusi Mahasiswa {pilih} per Angkatan")
+        st.markdown(f"<div style='font-size:15px;font-weight:600;padding:4px 0 6px 4px'>"
+                    f"Distribusi Mahasiswa {pilih} per Angkatan</div>", unsafe_allow_html=True)
         tbl = pv.fillna(0).astype(int).replace(0, pd.NA)
         if "on_select" in inspect.signature(st.dataframe).parameters:
             key = f"{page}|pivot|{ss.nonce}"
@@ -691,11 +761,11 @@ def lulusan():
         show(dual(avg.index, {"Rata-rata masa studi (bulan)": avg.Masa_Studi_Bulan},
                   {"Rata-rata semester lulus": avg.Jumlah_Semester_Ditempuh},
                   "Tren Rata-Rata Masa Studi dan Semester Lulus", "Bulan", "Semester",
-                  xtitle="Tahun Lulus"), pick=["Tahun_Lulus"])
+                  xtitle="Tahun lulus"), pick=["Tahun_Lulus"])
     with c2:
         fig = px.line(avg.reset_index(), x="Tahun_Lulus", y="IPK_Lulus", markers=True,
                       custom_data=["Tahun_Lulus"])
-        fig.update_xaxes(type="category", title_text="Tahun Lulus")
+        fig.update_xaxes(type="category", title_text="Tahun lulus")
         fig.update_yaxes(title_text="Rata-rata IPK")
         show(style(fig, "Tren Rata-Rata IPK Lulusan"), pick=["Tahun_Lulus"])
     c3, c4 = st.columns(2)
@@ -704,7 +774,7 @@ def lulusan():
             ["Tahun_Lulus", "Predikat_Kelulusan"], as_index=False).size()
         fig = px.line(k, x="Tahun_Lulus", y="size", color="Predikat_Kelulusan", markers=True,
                       custom_data=["Tahun_Lulus", "Predikat_Kelulusan"])
-        fig.update_xaxes(type="category", title_text="Tahun Lulus")
+        fig.update_xaxes(type="category", title_text="Tahun lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
         show(style(fig, "Distribusi Predikat Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Predikat_Kelulusan"])
     with c4:
@@ -712,7 +782,7 @@ def lulusan():
             ["Tahun_Lulus", "Kategori_Kelulusan"], as_index=False).size()
         fig = px.line(k, x="Tahun_Lulus", y="size", color="Kategori_Kelulusan", markers=True,
                       custom_data=["Tahun_Lulus", "Kategori_Kelulusan"])
-        fig.update_xaxes(type="category", title_text="Tahun Lulus")
+        fig.update_xaxes(type="category", title_text="Tahun lulus")
         fig.update_yaxes(title_text="Jumlah mahasiswa")
         show(style(fig, "Distribusi Kategori Kelulusan Mahasiswa"), pick=["Tahun_Lulus", "Kategori_Kelulusan"])
     pr = flt(L, ex=["Nama_Prodi"]).groupby("Nama_Prodi", as_index=False).agg(
