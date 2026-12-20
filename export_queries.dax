@@ -1,0 +1,153 @@
+// =====================================================================
+// export_queries.dax
+// Delapan kueri DAX untuk mengekspor data model Power BI Anda menjadi CSV
+// agregat/anonim (TANPA NIM, TANPA ID pendaftar) yang dibaca app.py.
+//
+// Cara pakai: buka file .pbix di Power BI Desktop > tampilan "DAX query view"
+// (atau sambungkan DAX Studio ke model yang sama), jalankan SATU kueri
+// per kali, lalu ekspor hasilnya ke CSV dengan nama persis seperti judul
+// di bawah, simpan di folder data/.
+// Nama kolom "tabel[Kolom]" otomatis dirapikan oleh app.py.
+// =====================================================================
+
+
+// ---------- 1) data/pendaftar.csv ----------
+EVALUATE
+SUMMARIZECOLUMNS(
+    fact_pendaftar16[Tahun],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    dim_jalur2[Nama_Jalur],
+    dim_gender1[Gender],
+    fact_pendaftar16[Status_Seleksi],
+    fact_pendaftar16[Status_Registrasi],
+    "Pendaftar", DISTINCTCOUNT ( fact_pendaftar16[ID_Pendaftar] ),
+    "SumNilai",  SUM ( fact_pendaftar16[Nilai_Seleksi] ),
+    "NNilai",    COUNT ( fact_pendaftar16[Nilai_Seleksi] )
+)
+
+
+// ---------- 2) data/pendaftar_provinsi.csv ----------
+EVALUATE
+SUMMARIZECOLUMNS(
+    fact_pendaftar16[Tahun],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    dim_provinsi7[Nama_Provinsi],
+    fact_pendaftar16[Status_Seleksi],
+    "Pendaftar", DISTINCTCOUNT ( fact_pendaftar16[ID_Pendaftar] )
+)
+
+
+// ---------- 3) data/pendaftar_sekolah.csv ----------
+// Dibatasi 50 sekolah dengan pendaftar terbanyak agar file tetap kecil
+// (dashboard hanya menampilkan 12 teratas).
+EVALUATE
+VAR TopSekolah =
+    TOPN (
+        50,
+        ALL ( dim_sekolah8[Nama_Sekolah] ),
+        CALCULATE ( DISTINCTCOUNT ( fact_pendaftar16[ID_Pendaftar] ) ),
+        DESC
+    )
+RETURN
+    SUMMARIZECOLUMNS(
+        fact_pendaftar16[Tahun],
+        dim_prodi6[Nama_Fakultas],
+        dim_prodi6[Nama_Prodi],
+        dim_sekolah8[Nama_Sekolah],
+        fact_pendaftar16[Status_Registrasi],
+        TopSekolah,
+        "Pendaftar", DISTINCTCOUNT ( fact_pendaftar16[ID_Pendaftar] )
+    )
+
+
+// ---------- 4) data/pendaftar_desil.csv ----------
+EVALUATE
+SUMMARIZECOLUMNS(
+    fact_pendaftar16[Tahun],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    fact_pendaftar16[desil_pendaftar1.Desil],
+    dim_gender1[Gender],
+    "Pendaftar", DISTINCTCOUNT ( fact_pendaftar16[ID_Pendaftar] )
+)
+
+
+// ---------- 5) data/akademik.csv ----------
+EVALUATE
+SUMMARIZECOLUMNS(
+    dim_semester9[Tahun_Akademik],
+    dim_semester9[Jenis_Semester],
+    dim_semester9[Urutan],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    fact_akademik_semester13[Angkatan],
+    dim_status_akademik10[Status_Akademik],
+    "Mahasiswa",    DISTINCTCOUNT ( fact_akademik_semester13[NIM] ),
+    "SumIPS",       SUM ( fact_akademik_semester13[IP_Semester] ),
+    "NIPS",         COUNT ( fact_akademik_semester13[IP_Semester] ),
+    "SumIPK",       SUM ( fact_akademik_semester13[IPK] ),
+    "NIPK",         COUNT ( fact_akademik_semester13[IPK] ),
+    "SumSKSBelum",  SUM ( fact_akademik_semester13[SKS_Wajib_Belum_Lulus] ),
+    "Mhs9Plus",     CALCULATE (
+                        DISTINCTCOUNT ( fact_akademik_semester13[NIM] ),
+                        fact_akademik_semester13[Semester_Ke] >= 9
+                    )
+)
+
+
+// ---------- 6) data/akademik_ips.csv ----------
+// Distribusi IPS dibulatkan 1 desimal.
+EVALUATE
+GROUPBY (
+    ADDCOLUMNS (
+        SUMMARIZECOLUMNS(
+            dim_semester9[Tahun_Akademik],
+            dim_semester9[Jenis_Semester],
+            dim_prodi6[Nama_Fakultas],
+            dim_prodi6[Nama_Prodi],
+            fact_akademik_semester13[IP_Semester],
+            "N", DISTINCTCOUNT ( fact_akademik_semester13[NIM] )
+        ),
+        "IPS_Bin", ROUND ( fact_akademik_semester13[IP_Semester], 1 )
+    ),
+    dim_semester9[Tahun_Akademik],
+    dim_semester9[Jenis_Semester],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    [IPS_Bin],
+    "Mahasiswa", SUMX ( CURRENTGROUP (), [N] )
+)
+
+
+// ---------- 7) data/akademik_ditempuh.csv ----------
+EVALUATE
+SUMMARIZECOLUMNS(
+    dim_semester9[Tahun_Akademik],
+    dim_semester9[Jenis_Semester],
+    dim_semester9[Urutan],
+    dim_prodi6[Nama_Fakultas],
+    dim_prodi6[Nama_Prodi],
+    fact_akademik_semester13[Jumlah_Semester_Ditempuh],
+    "Mahasiswa", DISTINCTCOUNT ( fact_akademik_semester13[NIM] ),
+    "SumIPS",    SUM ( fact_akademik_semester13[IP_Semester] ),
+    "NIPS",      COUNT ( fact_akademik_semester13[IP_Semester] )
+)
+
+
+// ---------- 8) data/lulusan.csv ----------
+// Satu baris per lulusan, tanpa NIM (anonim). Dipakai agar median
+// IPK dan median masa studi bisa dihitung persis seperti di Power BI.
+EVALUATE
+SELECTCOLUMNS (
+    fact_lulusan15,
+    "Tahun_Lulus",              fact_lulusan15[Tahun_Lulus],
+    "Nama_Fakultas",            RELATED ( dim_prodi6[Nama_Fakultas] ),
+    "Nama_Prodi",               RELATED ( dim_prodi6[Nama_Prodi] ),
+    "Kategori_Kelulusan",       RELATED ( dim_kategori_lulus3[Kategori_Kelulusan] ),
+    "Predikat_Kelulusan",       RELATED ( dim_predikat5[Predikat_Kelulusan] ),
+    "Masa_Studi_Bulan",         fact_lulusan15[Masa_Studi_Bulan],
+    "IPK_Lulus",                fact_lulusan15[IPK_Lulus],
+    "Jumlah_Semester_Ditempuh", fact_lulusan15[Jumlah_Semester_Ditempuh]
+)
